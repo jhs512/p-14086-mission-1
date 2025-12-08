@@ -3,7 +3,7 @@ package com.ll;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import lombok.SneakyThrows; // 체크 예외를 언체크 예외로 감싸주는 롬복
+import lombok.SneakyThrows;
 
 import java.sql.*;
 import java.time.LocalDateTime;
@@ -13,6 +13,10 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
+/**
+ * Fluent SQL builder and executor.
+ * Wraps JDBC operations and provides object mapping via Jackson.
+ */
 public class Sql {
     private final Connection connection;
     private final StringBuilder sqlBuilder;
@@ -33,6 +37,9 @@ public class Sql {
         this.devMode = devMode;
     }
 
+    /**
+     * Appends a SQL fragment.
+     */
     public Sql append(String sql) {
         if (sqlBuilder.length() > 0) {
             sqlBuilder.append(" ");
@@ -41,42 +48,45 @@ public class Sql {
         return this;
     }
 
+    /**
+     * Appends a SQL fragment with bind parameters.
+     */
     public Sql append(String sql, Object... parameters) {
         append(sql);
         Collections.addAll(params, parameters);
         return this;
     }
 
+    /**
+     * Handles `IN` clauses by expanding the `?` placeholder based on array size.
+     * e.g., "id IN (?)" with [1, 2] -> "id IN (?, ?)"
+     */
     public Sql appendIn(String sql, Object... parameters) {
         Object[] actualParams = normalizeArrayParams(parameters);
-
-        if (actualParams.length == 0) {
-            return this;
-        }
+        if (actualParams.length == 0) return this;
 
         String placeholders = String.join(", ", Collections.nCopies(actualParams.length, "?"));
         String modifiedSql = sql.replaceFirst("\\?", placeholders);
 
         append(modifiedSql);
         Collections.addAll(params, actualParams);
-
         return this;
     }
 
+    // Normalizes primitive arrays (int[], long[]) to Object[]
     private Object[] normalizeArrayParams(Object[] parameters) {
         if (parameters.length == 1 && parameters[0] != null && parameters[0].getClass().isArray()) {
             Object array = parameters[0];
-            if (array instanceof Object[]) {
-                return (Object[]) array;
-            } else if (array instanceof long[]) {
-                return LongStream.of((long[]) array).boxed().toArray();
-            } else if (array instanceof int[]) {
-                return IntStream.of((int[]) array).boxed().toArray();
-            }
+            if (array instanceof Object[]) return (Object[]) array;
+            else if (array instanceof long[]) return LongStream.of((long[]) array).boxed().toArray();
+            else if (array instanceof int[]) return IntStream.of((int[]) array).boxed().toArray();
         }
         return parameters;
     }
 
+    /**
+     * Executes INSERT and returns the generated primary key.
+     */
     public long insert() {
         return execute(pstmt -> {
             pstmt.executeUpdate();
@@ -94,17 +104,15 @@ public class Sql {
         return update();
     }
 
+    /**
+     * Executes SELECT and returns a list of maps (Column -> Value).
+     */
     public List<Map<String, Object>> selectRows() {
         return executeQuery(rs -> {
             List<Map<String, Object>> rows = new ArrayList<>();
             ResultSetMetaData metaData = rs.getMetaData();
             int columnCount = metaData.getColumnCount();
-
-            // 성능 최적화: 컬럼 이름을 반복문 밖에서 미리 추출 (캐싱)
-            String[] columnNames = new String[columnCount];
-            for (int i = 0; i < columnCount; i++) {
-                columnNames[i] = metaData.getColumnName(i + 1);
-            }
+            String[] columnNames = getColumnNames(metaData, columnCount);
 
             while (rs.next()) {
                 rows.add(mapRow(rs, metaData, columnNames));
@@ -113,17 +121,33 @@ public class Sql {
         });
     }
 
+    /**
+     * Executes SELECT and returns the first row as a map.
+     */
     public Map<String, Object> selectRow() {
-        List<Map<String, Object>> rows = selectRows();
-        return rows.isEmpty() ? null : rows.get(0);
+        return executeQuery(rs -> {
+            if (rs.next()) {
+                ResultSetMetaData metaData = rs.getMetaData();
+                int columnCount = metaData.getColumnCount();
+                String[] columnNames = getColumnNames(metaData, columnCount);
+                return mapRow(rs, metaData, columnNames);
+            }
+            return null;
+        });
     }
 
+    /**
+     * Maps results to a List of POJOs using Jackson.
+     */
     public <T> List<T> selectRows(Class<T> clazz) {
         return selectRows().stream()
                 .map(row -> objectMapper.convertValue(row, clazz))
                 .collect(Collectors.toList());
     }
 
+    /**
+     * Maps the first result to a POJO using Jackson.
+     */
     public <T> T selectRow(Class<T> clazz) {
         Map<String, Object> row = selectRow();
         return row == null ? null : objectMapper.convertValue(row, clazz);
@@ -157,6 +181,7 @@ public class Sql {
 
     // --- Helper Methods ---
 
+    @SneakyThrows
     private <T> T execute(StatementExecutor<T> executor, boolean returnGeneratedKeys) {
         logDebug();
         String sql = sqlBuilder.toString();
@@ -165,11 +190,10 @@ public class Sql {
         try (PreparedStatement pstmt = connection.prepareStatement(sql, autoGeneratedKeys)) {
             setParameters(pstmt);
             return executor.execute(pstmt);
-        } catch (SQLException e) {
-            throw new RuntimeException(e); // 혹은 커스텀 예외(SqlException) 사용 권장
         }
     }
 
+    @SneakyThrows
     private <T> T executeQuery(ResultSetExtractor<T> extractor) {
         logDebug();
         String sql = sqlBuilder.toString();
@@ -179,8 +203,6 @@ public class Sql {
             try (ResultSet rs = pstmt.executeQuery()) {
                 return extractor.extract(rs);
             }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
         }
     }
 
@@ -188,12 +210,20 @@ public class Sql {
         return executeQuery(rs -> rs.next() ? extractor.extract(rs) : null);
     }
 
-    // 성능 최적화: 미리 추출한 columnNames 배열을 사용
-    private Map<String, Object> mapRow(ResultSet rs, ResultSetMetaData metaData, String[] columnNames) throws SQLException {
-        Map<String, Object> row = new LinkedHashMap<>();
-        int columnCount = columnNames.length;
-
+    // Caches column names to avoid repeated metadata lookups
+    @SneakyThrows
+    private String[] getColumnNames(ResultSetMetaData metaData, int columnCount) {
+        String[] columnNames = new String[columnCount];
         for (int i = 0; i < columnCount; i++) {
+            columnNames[i] = metaData.getColumnName(i + 1);
+        }
+        return columnNames;
+    }
+
+    @SneakyThrows
+    private Map<String, Object> mapRow(ResultSet rs, ResultSetMetaData metaData, String[] columnNames) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        for (int i = 0; i < columnNames.length; i++) {
             String columnName = columnNames[i];
             int columnIndex = i + 1;
             Object value = rs.getObject(columnIndex);
@@ -208,7 +238,8 @@ public class Sql {
         return row;
     }
 
-    private Boolean parseBooleanFromResultSet(ResultSet rs) throws SQLException {
+    @SneakyThrows
+    private Boolean parseBooleanFromResultSet(ResultSet rs) {
         Object value = rs.getObject(1);
         if (value instanceof Boolean) return (Boolean) value;
         if (value instanceof Number) return ((Number) value).intValue() != 0;
@@ -220,7 +251,8 @@ public class Sql {
         return false;
     }
 
-    private void setParameters(PreparedStatement pstmt) throws SQLException {
+    @SneakyThrows
+    private void setParameters(PreparedStatement pstmt) {
         for (int i = 0; i < params.size(); i++) {
             pstmt.setObject(i + 1, params.get(i));
         }
@@ -233,6 +265,7 @@ public class Sql {
         }
     }
 
+    // Reconstructs SQL for debugging (Safe against regex injection)
     private String buildRawSql() {
         String sql = sqlBuilder.toString();
         for (Object param : params) {
@@ -244,9 +277,6 @@ public class Sql {
             } else {
                 value = String.valueOf(param);
             }
-
-            // 안전성 강화: 파라미터 값에 $, \ 등의 정규식 특수문자가 포함되어 있을 경우 에러 방지
-            // Matcher.quoteReplacement 사용
             sql = sql.replaceFirst("\\?", Matcher.quoteReplacement(value));
         }
         return sql;
