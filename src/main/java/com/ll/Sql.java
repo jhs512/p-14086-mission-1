@@ -3,13 +3,15 @@ package com.ll;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import lombok.SneakyThrows; // 체크 예외를 언체크 예외로 감싸주는 롬복
 
 import java.sql.*;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.regex.Matcher;
 import java.util.stream.Collectors;
-import java.util.stream.LongStream;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 public class Sql {
     private final Connection connection;
@@ -61,7 +63,6 @@ public class Sql {
         return this;
     }
 
-    // 배열 파라미터를 Object[]로 정규화
     private Object[] normalizeArrayParams(Object[] parameters) {
         if (parameters.length == 1 && parameters[0] != null && parameters[0].getClass().isArray()) {
             Object array = parameters[0];
@@ -99,8 +100,14 @@ public class Sql {
             ResultSetMetaData metaData = rs.getMetaData();
             int columnCount = metaData.getColumnCount();
 
+            // 성능 최적화: 컬럼 이름을 반복문 밖에서 미리 추출 (캐싱)
+            String[] columnNames = new String[columnCount];
+            for (int i = 0; i < columnCount; i++) {
+                columnNames[i] = metaData.getColumnName(i + 1);
+            }
+
             while (rs.next()) {
-                rows.add(mapRow(rs, metaData, columnCount));
+                rows.add(mapRow(rs, metaData, columnNames));
             }
             return rows;
         });
@@ -150,7 +157,6 @@ public class Sql {
 
     // --- Helper Methods ---
 
-    // 공통 실행 로직 (INSERT, UPDATE, DELETE)
     private <T> T execute(StatementExecutor<T> executor, boolean returnGeneratedKeys) {
         logDebug();
         String sql = sqlBuilder.toString();
@@ -160,11 +166,10 @@ public class Sql {
             setParameters(pstmt);
             return executor.execute(pstmt);
         } catch (SQLException e) {
-            throw new RuntimeException(e);
+            throw new RuntimeException(e); // 혹은 커스텀 예외(SqlException) 사용 권장
         }
     }
 
-    // 공통 조회 로직 (SELECT)
     private <T> T executeQuery(ResultSetExtractor<T> extractor) {
         logDebug();
         String sql = sqlBuilder.toString();
@@ -179,18 +184,21 @@ public class Sql {
         }
     }
 
-    // 단일 값 조회 헬퍼
     private <T> T selectScalar(ScalarExtractor<T> extractor) {
         return executeQuery(rs -> rs.next() ? extractor.extract(rs) : null);
     }
 
-    private Map<String, Object> mapRow(ResultSet rs, ResultSetMetaData metaData, int columnCount) throws SQLException {
+    // 성능 최적화: 미리 추출한 columnNames 배열을 사용
+    private Map<String, Object> mapRow(ResultSet rs, ResultSetMetaData metaData, String[] columnNames) throws SQLException {
         Map<String, Object> row = new LinkedHashMap<>();
-        for (int i = 1; i <= columnCount; i++) {
-            String columnName = metaData.getColumnName(i);
-            Object value = rs.getObject(i);
+        int columnCount = columnNames.length;
 
-            if (value instanceof byte[] && metaData.getColumnType(i) == Types.BIT) {
+        for (int i = 0; i < columnCount; i++) {
+            String columnName = columnNames[i];
+            int columnIndex = i + 1;
+            Object value = rs.getObject(columnIndex);
+
+            if (value instanceof byte[] && metaData.getColumnType(columnIndex) == Types.BIT) {
                 byte[] bytes = (byte[]) value;
                 value = bytes.length > 0 && bytes[0] != 0;
             }
@@ -236,14 +244,14 @@ public class Sql {
             } else {
                 value = String.valueOf(param);
             }
-            // replaceFirst는 정규식을 사용하므로 파라미터 값에 특수문자가 있을 경우를 대비해 quoteReplacement 사용 고려 가능하나
-            // 원본 로직 유지를 위해 단순 구현
-            sql = sql.replaceFirst("\\?", value);
+
+            // 안전성 강화: 파라미터 값에 $, \ 등의 정규식 특수문자가 포함되어 있을 경우 에러 방지
+            // Matcher.quoteReplacement 사용
+            sql = sql.replaceFirst("\\?", Matcher.quoteReplacement(value));
         }
         return sql;
     }
 
-    // Functional Interfaces for internal use
     @FunctionalInterface
     interface StatementExecutor<T> {
         T execute(PreparedStatement pstmt) throws SQLException;
