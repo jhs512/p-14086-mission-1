@@ -6,10 +6,10 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import java.sql.*;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
+import java.util.stream.IntStream;
 
 public class Sql {
     private final Connection connection;
@@ -41,145 +41,69 @@ public class Sql {
 
     public Sql append(String sql, Object... parameters) {
         append(sql);
-        for (Object param : parameters) {
-            params.add(param);
-        }
+        Collections.addAll(params, parameters);
         return this;
     }
 
     public Sql appendIn(String sql, Object... parameters) {
-        Object[] actualParams = parameters;
+        Object[] actualParams = normalizeArrayParams(parameters);
 
-        if (parameters.length == 1 && parameters[0] != null && parameters[0].getClass().isArray()) {
-            if (parameters[0] instanceof Object[]) {
-                actualParams = (Object[]) parameters[0];
-            } else if (parameters[0] instanceof long[]) {
-                long[] arr = (long[]) parameters[0];
-                actualParams = new Object[arr.length];
-                for (int i = 0; i < arr.length; i++) {
-                    actualParams[i] = arr[i];
-                }
-            } else if (parameters[0] instanceof int[]) {
-                int[] arr = (int[]) parameters[0];
-                actualParams = new Object[arr.length];
-                for (int i = 0; i < arr.length; i++) {
-                    actualParams[i] = arr[i];
-                }
-            }
+        if (actualParams.length == 0) {
+            return this;
         }
 
-        StringBuilder placeholders = new StringBuilder();
-        for (int i = 0; i < actualParams.length; i++) {
-            if (i > 0) {
-                placeholders.append(", ");
-            }
-            placeholders.append("?");
-            params.add(actualParams[i]);
-        }
+        String placeholders = String.join(", ", Collections.nCopies(actualParams.length, "?"));
+        String modifiedSql = sql.replaceFirst("\\?", placeholders);
 
-        String modifiedSql = sql.replaceFirst("\\?", placeholders.toString());
-
-        if (sqlBuilder.length() > 0) {
-            sqlBuilder.append(" ");
-        }
-        sqlBuilder.append(modifiedSql);
+        append(modifiedSql);
+        Collections.addAll(params, actualParams);
 
         return this;
     }
 
-    public long insert() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-            setParameters(pstmt);
-            pstmt.executeUpdate();
-
-            try (ResultSet rs = pstmt.getGeneratedKeys()) {
-                if (rs.next()) {
-                    return rs.getLong(1);
-                }
+    // 배열 파라미터를 Object[]로 정규화
+    private Object[] normalizeArrayParams(Object[] parameters) {
+        if (parameters.length == 1 && parameters[0] != null && parameters[0].getClass().isArray()) {
+            Object array = parameters[0];
+            if (array instanceof Object[]) {
+                return (Object[]) array;
+            } else if (array instanceof long[]) {
+                return LongStream.of((long[]) array).boxed().toArray();
+            } else if (array instanceof int[]) {
+                return IntStream.of((int[]) array).boxed().toArray();
             }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
         }
+        return parameters;
+    }
 
-        return 0;
+    public long insert() {
+        return execute(pstmt -> {
+            pstmt.executeUpdate();
+            try (ResultSet rs = pstmt.getGeneratedKeys()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        }, true);
     }
 
     public int update() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            return pstmt.executeUpdate();
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
+        return execute(PreparedStatement::executeUpdate, false);
     }
 
     public int delete() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            return pstmt.executeUpdate();
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
+        return update();
     }
 
     public List<Map<String, Object>> selectRows() {
-        String sql = sqlBuilder.toString();
+        return executeQuery(rs -> {
+            List<Map<String, Object>> rows = new ArrayList<>();
+            ResultSetMetaData metaData = rs.getMetaData();
+            int columnCount = metaData.getColumnCount();
 
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        List<Map<String, Object>> rows = new ArrayList<>();
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            try (ResultSet rs = pstmt.executeQuery()) {
-                ResultSetMetaData metaData = rs.getMetaData();
-                int columnCount = metaData.getColumnCount();
-
-                while (rs.next()) {
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    for (int i = 1; i <= columnCount; i++) {
-                        String columnName = metaData.getColumnName(i);
-                        Object value = rs.getObject(i);
-
-                        if (value instanceof byte[] && metaData.getColumnType(i) == Types.BIT) {
-                            byte[] bytes = (byte[]) value;
-                            value = bytes.length > 0 && bytes[0] != 0;
-                        }
-
-                        row.put(columnName, value);
-                    }
-                    rows.add(row);
-                }
+            while (rs.next()) {
+                rows.add(mapRow(rs, metaData, columnCount));
             }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-
-        return rows;
+            return rows;
+        });
     }
 
     public Map<String, Object> selectRow() {
@@ -188,14 +112,9 @@ public class Sql {
     }
 
     public <T> List<T> selectRows(Class<T> clazz) {
-        List<Map<String, Object>> rows = selectRows();
-        List<T> result = new ArrayList<>();
-
-        for (Map<String, Object> row : rows) {
-            result.add(objectMapper.convertValue(row, clazz));
-        }
-
-        return result;
+        return selectRows().stream()
+                .map(row -> objectMapper.convertValue(row, clazz))
+                .collect(Collectors.toList());
     }
 
     public <T> T selectRow(Class<T> clazz) {
@@ -204,132 +123,105 @@ public class Sql {
     }
 
     public LocalDateTime selectDatetime() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            try (ResultSet rs = pstmt.executeQuery()) {
-                if (rs.next()) {
-                    return rs.getObject(1, LocalDateTime.class);
-                }
-            }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-
-        return null;
+        return selectScalar(rs -> rs.getObject(1, LocalDateTime.class));
     }
 
     public Long selectLong() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            try (ResultSet rs = pstmt.executeQuery()) {
-                if (rs.next()) {
-                    return rs.getLong(1);
-                }
-            }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-
-        return null;
+        return selectScalar(rs -> rs.getLong(1));
     }
 
     public List<Long> selectLongs() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        List<Long> result = new ArrayList<>();
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            try (ResultSet rs = pstmt.executeQuery()) {
-                while (rs.next()) {
-                    result.add(rs.getLong(1));
-                }
+        return executeQuery(rs -> {
+            List<Long> result = new ArrayList<>();
+            while (rs.next()) {
+                result.add(rs.getLong(1));
             }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-
-        return result;
+            return result;
+        });
     }
 
     public String selectString() {
-        String sql = sqlBuilder.toString();
-
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
-        }
-
-        try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-            setParameters(pstmt);
-            try (ResultSet rs = pstmt.executeQuery()) {
-                if (rs.next()) {
-                    return rs.getString(1);
-                }
-            }
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-
-        return null;
+        return selectScalar(rs -> rs.getString(1));
     }
 
     public Boolean selectBoolean() {
-        String sql = sqlBuilder.toString();
+        return selectScalar(this::parseBooleanFromResultSet);
+    }
 
-        if (devMode) {
-            System.out.println("== rawSql ==");
-            System.out.println(buildRawSql());
+    // --- Helper Methods ---
+
+    // 공통 실행 로직 (INSERT, UPDATE, DELETE)
+    private <T> T execute(StatementExecutor<T> executor, boolean returnGeneratedKeys) {
+        logDebug();
+        String sql = sqlBuilder.toString();
+        int autoGeneratedKeys = returnGeneratedKeys ? Statement.RETURN_GENERATED_KEYS : Statement.NO_GENERATED_KEYS;
+
+        try (PreparedStatement pstmt = connection.prepareStatement(sql, autoGeneratedKeys)) {
+            setParameters(pstmt);
+            return executor.execute(pstmt);
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
         }
+    }
+
+    // 공통 조회 로직 (SELECT)
+    private <T> T executeQuery(ResultSetExtractor<T> extractor) {
+        logDebug();
+        String sql = sqlBuilder.toString();
 
         try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
             setParameters(pstmt);
             try (ResultSet rs = pstmt.executeQuery()) {
-                if (rs.next()) {
-                    Object value = rs.getObject(1);
-
-                    if (value instanceof Boolean) {
-                        return (Boolean) value;
-                    } else if (value instanceof Number) {
-                        return ((Number) value).intValue() != 0;
-                    } else if (value instanceof byte[]) {
-                        byte[] bytes = (byte[]) value;
-                        return bytes.length > 0 && bytes[0] != 0;
-                    } else if (value instanceof String) {
-                        return Boolean.parseBoolean((String) value);
-                    }
-                }
+                return extractor.extract(rs);
             }
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }
+    }
 
-        return null;
+    // 단일 값 조회 헬퍼
+    private <T> T selectScalar(ScalarExtractor<T> extractor) {
+        return executeQuery(rs -> rs.next() ? extractor.extract(rs) : null);
+    }
+
+    private Map<String, Object> mapRow(ResultSet rs, ResultSetMetaData metaData, int columnCount) throws SQLException {
+        Map<String, Object> row = new LinkedHashMap<>();
+        for (int i = 1; i <= columnCount; i++) {
+            String columnName = metaData.getColumnName(i);
+            Object value = rs.getObject(i);
+
+            if (value instanceof byte[] && metaData.getColumnType(i) == Types.BIT) {
+                byte[] bytes = (byte[]) value;
+                value = bytes.length > 0 && bytes[0] != 0;
+            }
+
+            row.put(columnName, value);
+        }
+        return row;
+    }
+
+    private Boolean parseBooleanFromResultSet(ResultSet rs) throws SQLException {
+        Object value = rs.getObject(1);
+        if (value instanceof Boolean) return (Boolean) value;
+        if (value instanceof Number) return ((Number) value).intValue() != 0;
+        if (value instanceof byte[]) {
+            byte[] bytes = (byte[]) value;
+            return bytes.length > 0 && bytes[0] != 0;
+        }
+        if (value instanceof String) return Boolean.parseBoolean((String) value);
+        return false;
     }
 
     private void setParameters(PreparedStatement pstmt) throws SQLException {
         for (int i = 0; i < params.size(); i++) {
-            Object param = params.get(i);
-            pstmt.setObject(i + 1, param);
+            pstmt.setObject(i + 1, params.get(i));
+        }
+    }
+
+    private void logDebug() {
+        if (devMode) {
+            System.out.println("== rawSql ==");
+            System.out.println(buildRawSql());
         }
     }
 
@@ -344,8 +236,26 @@ public class Sql {
             } else {
                 value = String.valueOf(param);
             }
+            // replaceFirst는 정규식을 사용하므로 파라미터 값에 특수문자가 있을 경우를 대비해 quoteReplacement 사용 고려 가능하나
+            // 원본 로직 유지를 위해 단순 구현
             sql = sql.replaceFirst("\\?", value);
         }
         return sql;
+    }
+
+    // Functional Interfaces for internal use
+    @FunctionalInterface
+    interface StatementExecutor<T> {
+        T execute(PreparedStatement pstmt) throws SQLException;
+    }
+
+    @FunctionalInterface
+    interface ResultSetExtractor<T> {
+        T extract(ResultSet rs) throws SQLException;
+    }
+
+    @FunctionalInterface
+    interface ScalarExtractor<T> {
+        T extract(ResultSet rs) throws SQLException;
     }
 }
